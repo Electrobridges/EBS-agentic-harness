@@ -4,7 +4,19 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from .model_agent import ModelAgent, _as_conversation
+from .observability import emit_tool_call
 from .providers.base import Conversation, Message, Provider, ToolCall, ToolResult, ToolSpec
+
+
+class TruncatedToolCallError(RuntimeError):
+    """The model ran out of tokens while writing a tool call.
+
+    Anthropic's own guidance on stop reasons is explicit about this case: a
+    max_tokens stop on a tool-use turn leaves the arguments half written, so
+    the call must not be executed -- the JSON that parsed may still be missing
+    the fields that made it safe.
+    https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons
+    """
 
 
 class ToolAgent(ModelAgent):
@@ -43,6 +55,14 @@ class ToolAgent(ModelAgent):
                 list(convo.messages), system=convo.system, tools=self.specs
             )
             convo = convo.with_message(reply)
+            self._report_truncation(reply)
+            if reply.tool_calls and reply.truncated:
+                names = ", ".join(call.name for call in reply.tool_calls)
+                raise TruncatedToolCallError(
+                    f"{self.name}: the model hit its token limit while writing tool "
+                    f"call(s) {names}; the arguments are incomplete, so nothing was "
+                    "executed. Raise the provider's max_tokens."
+                )
             if not reply.tool_calls:
                 return convo if self.emit == "conversation" else reply.content
             convo = convo.with_message(self._execute(reply.tool_calls))
@@ -53,6 +73,9 @@ class ToolAgent(ModelAgent):
     def _execute(self, tool_calls: tuple[ToolCall, ...]) -> Message:
         results = []
         for call in tool_calls:
+            # No-op unless this node is running under an Orchestrator with
+            # observers, which is what keeps the signature free of them.
+            emit_tool_call(call.name, call.arguments)
             try:
                 if call.name not in self.tools:
                     raise ValueError(f"no such tool: {call.name!r}")

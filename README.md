@@ -17,6 +17,20 @@ Agents backed by a real LLM provider are built from two pieces:
 See `examples/multi_provider_workflow.py` for a working Claude -> MiniMax
 pipeline.
 
+Beyond plain text between nodes, the harness also carries file-shaped outputs
+(`Artifact` + `LocalArtifactHandler`), verifies generated code by actually
+running its test suite and feeding failures back to the model
+(`SelfHealingAgent` + `TestRunnerTool`), and reports what each wave is doing
+while it runs (`WorkflowObserver`, with console and JSONL implementations).
+`examples/self_healing_codegen.py` uses all three together.
+
+Every model call is also accounted for: each reply carries its `Usage`
+(`input_tokens`/`output_tokens`) and a normalized `stop_reason`, which the
+`Orchestrator` aggregates into `WorkflowResult.usage` and `.usage_by_node` --
+including the nodes that failed, since those tokens were spent too. A reply the
+token budget cut off says so instead of coming back mysteriously empty, and a
+tool call truncated mid-write is never executed.
+
 Research behind the provider/graph design choices lives in `docs/`.
 
 ## Install

@@ -28,9 +28,99 @@ qué* existe el motor propio.
 | 2 | Un solo turno, sin memoria conversacional | ~1 día | — |
 | 3 | Sin tool use / function calling | ~3-4 días | 2 |
 | 4 | Sin ciclos (patrón generador ↔ crítico) | ~1 día | 1 |
+| 5 | Sin gestión formal de artefactos ni archivos de salida | ~1-2 días | 0 |
+| 6 | Sin auto-corrección guiada por tests (*Self-Healing Code Loop*) | ~2 días | 3, 4, 5 |
+| 7 | Sin observabilidad ni streaming en tiempo real para olas concurrentes | ~2-3 días | 1, 2 |
+| 8 | Sin contabilidad de tokens ni manejo de respuestas truncadas | ~1 día | 3, 7 |
 
 Fases 0-1 son prerrequisitos operativos: sin ellas, cualquier workflow real muere en el
 primer rate limit. Fase 2 es barata y desbloquea la 3. Fase 3 es el grueso del trabajo.
+Fases 5, 6 y 7 extienden el harness para desarrollo autónomo de software (artifacts, self-healing y observabilidad reactiva).
+La fase 8 salió de usar el harness en un proyecto real (generar una app Flask verificada por
+pruebas): apareció una respuesta vacía sin explicación y cero visibilidad de gasto en cuatro
+corridas. Su investigación de respaldo está en
+[`investigacion-uso-y-stop-reasons.md`](investigacion-uso-y-stop-reasons.md).
+
+## Estado de implementación
+
+Las ocho fases están implementadas. Dónde vive cada una:
+
+| Fase | Módulo(s) | Tests |
+|---|---|---|
+| 0 | `orchestrator.py`, `providers/` | `test_orchestrator.py` |
+| 1 | `retry.py`, `orchestrator.py`, cada `Provider` | `test_retry.py`, `test_orchestrator.py` |
+| 2 | `providers/base.py` (`Conversation`), `model_agent.py` | `test_model_agent.py` |
+| 3 | `tool_agent.py`, `providers/base.py`, adaptadores | `test_tool_agent.py`, `test_providers.py` |
+| 4 | `loop_agent.py` | `test_loop_agent.py` |
+| 5 | `artifacts.py` (+ `orchestrator.py`, `workflow.py`) | `test_artifacts.py` |
+| 6 | `self_healing.py` | `test_self_healing.py` |
+| 7 | `observability.py` (+ `orchestrator.py`, `tool_agent.py`) | `test_observability.py` |
+| 8 | `providers/base.py` (`Usage`, `stop_reason`), adaptadores, `observability.py` (`emit_usage`), `orchestrator.py`, `model_agent.py`, `tool_agent.py` | `test_usage.py`, `test_providers.py` |
+
+### Desviaciones respecto a lo planificado en las fases 5-7
+
+Lo que el código hace distinto de lo escrito arriba, y por qué:
+
+- **Cómo llegan los artefactos al `NodeResult`.** El plan define `NodeResult.artifacts`
+  pero no cómo se pueblan, dado que `Agent.run()` devuelve `Any`. Se agregó
+  `AgentOutput(value, artifacts)` como valor de retorno *opcional* de un agente. El
+  `Orchestrator` proyecta `.artifacts` sobre `NodeResult`, pero deja el `AgentOutput`
+  entero en `outputs[name]`: es lo que permite el `result.outputs[node].artifacts` que
+  pide el plan y que un `input_map` aguas abajo alcance los archivos. Para que eso no
+  contamine el prompt del nodo siguiente, `AgentOutput.__str__` delega en `value` y
+  `ModelAgent` desempaqueta explícitamente (`split_output`).
+- **`Workflow` ahora tiene `name`** (default `"workflow"`). Lo exigen las dos firmas del
+  plan: `ArtifactHandler.save(..., workflow_name=...)` y `on_workflow_start(workflow_name, ...)`.
+- **`LocalArtifactHandler` escribe plano** (`base_dir / artifact.path`) en vez de
+  namespacear por nodo: el consumidor principal es un sandbox de código, donde el árbol
+  que importan los tests tiene que ser el que describió el modelo. `subdir_per_node=True`
+  para el caso de colisiones. Agrega validación de rutas — un `path` generado por un
+  modelo puede ser `../../.ssh/authorized_keys` — y fuerza fin de línea LF.
+- **`SelfHealingAgent` recibe `artifact_handler` y `feedback` opcionales** (el plan solo
+  listaba `max_attempts`): el handler default es un `LocalArtifactHandler` sobre el
+  `cwd` del runner, y `feedback` permite reemplazar el mensaje de corrección sin
+  subclasear. El historial de diagnósticos que el plan pide en `SelfHealingError` se
+  modeló como `HealingAttempt(task, output, artifacts, test_result)`, que además es el
+  argumento que recibe `feedback`.
+- **El historial de intentos también sobrevive al camino exitoso.** El plan solo lo
+  guardaba en `SelfHealingError`, o sea únicamente cuando el ciclo fracasa. Pero
+  "convergió" y "convergió al tercer intento, después de estas dos fallas" no pueden
+  verse igual desde afuera, así que en éxito se devuelve un `SelfHealingOutput`
+  (subclase de `AgentOutput`, para que artefactos y valor se comporten idéntico para el
+  `Orchestrator` y para los nodos aguas abajo) con las mismas `.attempts` y un
+  `.healed`. Y cada ronda emite `emit_progress("healing_attempt", {...})` en el momento
+  en que ocurre.
+- **`WorkflowObserver` tiene un hook más: `on_progress(node_name, kind, detail)`.** Un
+  nodo que itera internamente (`SelfHealingAgent`, `LoopAgent`, `ToolAgent`) es, para el
+  observer, un único par `on_node_start`/`on_node_finish` opaco, por más rondas y llamadas
+  pagas al modelo que haya en el medio. Es genérico (`kind` + `detail`) a propósito: la
+  alternativa era meter `on_healing_attempt` — un concepto de la Fase 6 — en la interfaz
+  de la Fase 7, y repetir eso por cada feature futura.
+- **`default_feedback` manda stdout *y* stderr.** El plan proponía solo `{stderr}`, pero
+  pytest escribe los tracebacks en **stdout**: mandar stderr solo suele mandar nada útil.
+- **`TestRunnerTool` fuerza `PYTHONDONTWRITEBYTECODE=1`.** No estaba previsto y es un bug
+  real encontrado al escribir el test end-to-end: un `.pyc` se valida por mtime de la
+  fuente (resolución de **1 segundo**) más tamaño, y un ciclo de sanación reescribe el
+  mismo módulo en milisegundos — `return a - b` corregido a `return a + b` es
+  indistinguible del cacheado, así que la iteración 2 re-testeaba el código de la 1 y el
+  loop no convergía nunca. Sin bytecode en disco no hay caché que invalidar.
+- **`on_token`/`on_tool_call` se emiten por `ContextVar`.** Para cumplir "sin alterar las
+  firmas de `Agent` ni `Provider`", el `Orchestrator` publica `(observers, node_name)` en
+  un `ContextVar` dentro del hilo que corre el nodo, y `emit_token()`/`emit_tool_call()`
+  lo leen desde ahí. Así `ToolAgent` reporta sus llamadas sin recibir observers por
+  parámetro. `on_token` no tiene emisor propio todavía (no hay streaming en el núcleo,
+  sigue fuera de alcance): es el hook que llamaría un `Provider` con streaming.
+- **`ObserverGroup`** envuelve la lista de observers del plan y absorbe las excepciones de
+  cada hook en `.errors` (con tope) en lugar de descartarlas en silencio; un observer roto
+  que no deja rastro se confunde con un workflow que nunca emitió nada. Se agregó también
+  un `RecordingObserver` para tests y depuración.
+- **`on_workflow_finish` se emite desde un `finally`**, así que también reporta la corrida
+  que terminó en `WorkflowError`. Y todo nodo despachado emite exactamente un
+  `on_node_start` y un `on_node_finish`, los salteados incluidos (con `input_value=None`,
+  porque el input de un nodo salteado nunca se resuelve), para que el par se pueda tratar
+  como un span.
+- **`Orchestrator(max_workers=...)` mantiene su default actual** (`None`, que delega en el
+  `ThreadPoolExecutor`) en vez del `4` que aparece en el fragmento de la Fase 7.
 
 ---
 
@@ -437,21 +527,212 @@ como un nodo normal.
 
 ---
 
+## Fase 5 — Soporte de Artifacts y Salidas Estructuradas
+
+*Implementado en `artifacts.py`; ver desviaciones arriba.*
+
+**Problema.** Actualmente los agentes emiten cadenas de texto plano dentro de
+`history[i].output`. Cuando un agente genera código fuente (`server.py`, `app.js`),
+reportes Markdown o esquemas JSON complejos, no existe un mecanismo tipado en el harness
+para catalogar, validar y persistir estos archivos en disco ni para que los nodos aguas
+abajo los consuman de forma diferenciada sin ensuciar el prompt de entrada.
+
+**Diseño.** Introducir un tipo inmutable `Artifact` y un protocolo de persistencia desacoplado
+que no imponga I/O obligatorio en el núcleo:
+
+```python
+@dataclass(frozen=True)
+class Artifact:
+    path: str                          # Ruta relativa o nombre del artefacto (ej: "src/server.py")
+    content: str | bytes               # Contenido textual o binario
+    media_type: str = "text/plain"     # MIME type ("application/json", "text/markdown", etc.)
+    description: str | None = None
+
+
+@dataclass
+class NodeResult:
+    node_name: str
+    output: Any = None
+    artifacts: tuple[Artifact, ...] = ()   # Colección inmutable de artefactos generados
+    skipped: bool = False
+    error: BaseException | None = None
+    reason: str | None = None
+```
+
+Para la persistencia física sin acoplar el orquestador al sistema de archivos:
+
+```python
+class ArtifactHandler(ABC):
+    @abstractmethod
+    def save(self, artifact: Artifact, *, workflow_name: str, node_name: str) -> Path:
+        ...
+
+
+class LocalArtifactHandler(ArtifactHandler):
+    """Guarda artefactos en un directorio raíz base configurado."""
+    def __init__(self, base_dir: Path | str) -> None:
+        self.base_dir = Path(base_dir)
+```
+
+`Orchestrator` acepta opcionalmente `artifact_handler: ArtifactHandler | None = None`. Si
+está presente, persiste automáticamente los artefactos emitidos al terminar cada nodo exitoso.
+
+**Compatibilidad.** `artifacts` tiene como default una tupla vacía `()`; ningún test existente
+se altera. Si un nodo no genera artefactos, el flujo opera idéntico a hoy.
+
+**Tests nuevos:** nodo emite `Artifact` textual → se propaga en `NodeResult.artifacts`;
+`LocalArtifactHandler` escribe en directorio temporal preservando codificación UTF-8;
+nodos dependientes acceden a `result.outputs[node].artifacts` sin ambigüedad.
+
+---
+
+## Fase 6 — Ciclos de Auto-Corrección y Ejecución de Pruebas (*Self-Healing Code Loop*)
+
+*Implementado en `self_healing.py`; ver desviaciones arriba.*
+
+**Problema.** En tareas de generación de software o refactorización, un LLM frecuentemente
+produce código con errores sintácticos o tests fallidos. El harness necesita un patrón
+robusto donde un agente genere código, un ejecutor valide el resultado en un entorno
+aislado (ej. ejecutando `pytest`, `unittest` o analizadores estáticos), y si hay fallos,
+el diagnóstico y *traceback* se inyecten automáticamente en una nueva iteración de corrección.
+
+**Diseño.** Combinar `ToolAgent` (Fase 3), `LoopAgent` (Fase 4) y `Artifact` (Fase 5)
+en un agente especializado `SelfHealingAgent` o un sub-workflow de convergencia guiada por pruebas:
+
+```python
+@dataclass(frozen=True)
+class TestExecutionResult:
+    passed: bool
+    exit_code: int
+    stdout: str
+    stderr: str
+    duration_seconds: float
+
+
+class TestRunnerTool:
+    """Herramienta segura para ejecutar suites de prueba en un subproceso aislado."""
+    def __init__(self, cwd: Path | str, timeout: float = 30.0) -> None:
+        self.cwd = Path(cwd)
+        self.timeout = timeout
+
+    def run_tests(self, command: list[str]) -> TestExecutionResult:
+        ...  # subprocess.run con captura estricta de stdout/stderr y timeout
+
+
+class SelfHealingAgent(Agent):
+    """
+    Coordina un ciclo de generación -> persistencia de artefactos -> ejecución de tests.
+    Si los tests fallan, inyecta stdout/stderr como feedback y reintenta hasta converger.
+    """
+    def __init__(
+        self,
+        generator_agent: ModelAgent,
+        test_runner: TestRunnerTool,
+        test_command: list[str],
+        *,
+        max_attempts: int = 4,
+        name: str | None = None
+    ) -> None:
+        ...
+```
+
+**Flujo de ejecución:**
+1. `generator_agent` produce o edita artefactos de código (`Artifact`).
+2. Se escriben en el directorio de trabajo del sandbox.
+3. `test_runner` ejecuta la suite de validación (ej. `pytest tests/test_functional.py`).
+4. Si `exit_code == 0`: el agente concluye exitosamente y emite el código validado.
+5. Si `exit_code != 0`: se captura el error/traceback y se construye un mensaje de corrección
+   estructurado: `"La suite falló con el siguiente error: {stderr}\nCorrige el archivo conservando la funcionalidad."`
+6. Se repite hasta éxito o agotar `max_attempts` (lanzando `SelfHealingError` con los resultados parciales).
+
+**Seguridad y Aislamiento:**
+- Timeouts estrictos por ejecución de comando para evitar procesos colgados.
+- Ejecución confinada a un directorio de trabajo (`sandbox_dir`).
+
+**Tests nuevos:** suite pasa en primer intento (1 iteración); suite falla en intento 1 y pasa en
+intento 2 tras inyectar traceback; agotamiento de `max_attempts` lanza `SelfHealingError` con
+historial de diagnósticos.
+
+---
+
+## Fase 7 — Observabilidad y Streaming Basado en Eventos (`WorkflowObserver`)
+
+*Implementado en `observability.py`; ver desviaciones arriba.*
+
+**Problema.** Durante la ejecución de olas concurrentes en el `ThreadPoolExecutor`, el
+orquestador es una "caja negra" hasta que concluye cada ola. En entornos de producción o
+interfaces interactivas, se requiere visibilidad en tiempo real: saber qué nodos inician,
+qué llamadas a herramientas se están procesando y recibir tokens de streaming sin romper
+el contrato sincrónico `run() -> WorkflowResult`.
+
+**Diseño.** Implementar el patrón Observer desacoplado y *thread-safe*, sin alterar las
+firmas fundamentales de `Agent` ni `Provider`:
+
+```python
+class WorkflowObserver(ABC):
+    def on_workflow_start(self, workflow_name: str, initial_input: Any) -> None: ...
+    def on_wave_start(self, wave_index: int, node_names: list[str]) -> None: ...
+    def on_node_start(self, node_name: str, input_value: Any) -> None: ...
+    def on_token(self, node_name: str, token: str) -> None: ...
+    def on_tool_call(self, node_name: str, tool_name: str, arguments: dict) -> None: ...
+    def on_node_finish(self, node_name: str, result: NodeResult) -> None: ...
+    def on_workflow_finish(self, result: WorkflowResult) -> None: ...
+
+
+class ConsoleStreamObserver(WorkflowObserver):
+    """Renderiza en terminal el avance de olas, inicio de nodos y tokens en vivo."""
+    ...
+
+
+class JSONLinesTelemetryObserver(WorkflowObserver):
+    """Registra eventos estructurados en un log JSONL para observabilidad y auditoría."""
+    ...
+```
+
+**Integración en el Orquestador:**
+```python
+class Orchestrator:
+    def __init__(
+        self,
+        *,
+        max_workers: int = 4,
+        on_error: Literal["raise", "skip"] = "raise",
+        observers: list[WorkflowObserver] | None = None,
+        artifact_handler: ArtifactHandler | None = None,
+    ) -> None:
+        self.observers = observers or []
+        ...
+```
+
+**Por qué eventos y no generadores síncronos:** Un generador `yield` bloquea el hilo consumidor
+y rompe la ejecución en paralelo del `ThreadPoolExecutor`. Con callbacks thread-safe, cada hilo
+de la ola emite eventos a los observers concurrentemente (usando `threading.Lock` si el observer
+lo requiere), manteniendo la arquitectura DAG intacta.
+
+**Tests nuevos:** observer registra el ciclo completo de eventos en orden; múltiples nodos en la
+misma ola emiten eventos thread-safe; observer que lanza excepción no detiene la ejecución del
+grafo (aislamiento de telemetría).
+
+---
+
 ## Fuera del alcance de este plan
 
-- **Contabilidad de tokens y costo.** Ni `Message` ni `WorkflowResult` llevan `usage` hoy.
-  No es una de las cinco brechas listadas, pero las Fases 3 y 4 multiplican las llamadas
-  por nodo, así que se vuelve necesario poco después. Forma mínima futura:
-  `Usage(input_tokens, output_tokens)` opcional en `Message`, agregada en `WorkflowResult`.
-- **Streaming.** Requiere cambiar el contrato de `run()` de un valor a un iterador; afecta
-  a `Agent`, no solo a `Provider`. Es un rediseño, no una extensión.
-- **`async`/`await`.** El `ThreadPoolExecutor` es suficiente para I/O de red; migrar a
-  asyncio obligaría a duplicar todos los adaptadores.
-- **Persistencia / checkpointing.** Solo tiene sentido si aparecen workflows de larga
-  duración que deban sobrevivir a un reinicio del proceso.
-- **Exponer cada nodo como endpoint A2A.** Ya anotado como evolución natural en
-  [`orquestacion-multi-proveedor.md` §1](orquestacion-multi-proveedor.md); no bloquea nada
-  de lo anterior.
+- **Persistencia distribuida de estado / Checkpointing en BD.** Guardar el DAG a mitad de
+  ejecución en PostgreSQL/Redis solo tiene sentido si aparecen workflows de días de duración
+  que deban sobrevivir a reinicios del servidor.
+- **Migración a `async`/`await`.** El `ThreadPoolExecutor` con observadores es suficiente y
+  óptimo para I/O de red; migrar a asyncio duplicaría todos los adaptadores y herramientas
+  sin ganancia de rendimiento medible.
+- **Protocolo Agent-to-Agent (A2A) distribuido.** Exponer nodos individuales como microservicios
+  HTTP remotos es una capa externa de red que consume este harness, no parte del núcleo.
+- **Costo en dinero.** La fase 8 contabiliza *tokens*, no dólares: las tablas de precios por
+  modelo envejecen mal y meterían una lista de precios de siete vendors en un paquete sin
+  dependencias. Con `Usage` en la mano, el cálculo queda del lado de quien lo necesite.
+- **Continuación automática de respuestas truncadas.** Anthropic la sugiere como opción; acá
+  se reporta el truncamiento y la decisión queda en el workflow, porque reintentar en
+  silencio duplica el gasto que recién ahora se puede ver.
+
+---
 
 ## Orden de merge sugerido
 
@@ -459,11 +740,17 @@ como un nodo normal.
 0.1 entorno + commit base
  ├─ 0.2 final ─────────┐
  ├─ 0.3 content nulo ──┤
- │                     ├─ 1.1 retries/timeouts ─ 1.2 Retrying ─ 1.3 aislamiento ─┐
- │                     │                                                         ├─ 4 LoopAgent
- └─ 2 Conversation ─ 3.1 tipos ─ 3.2 vendors ─ 3.3 ToolAgent ────────────────────┘
+ │                     ├─ 1.1 retries/timeouts ─ 1.2 Retrying ─ 1.3 aislamiento ───────────────┐
+ │                     │                                                                       ├─ 4 LoopAgent ─┐
+ └─ 2 Conversation ─ 3.1 tipos ─ 3.2 vendors ─ 3.3 ToolAgent ─────────────────────────────────┤               │
+                       │                                                                       │               ├─ 6 Self-Healing Loop
+                       ├─ 5 Artifacts & Storage ───────────────────────────────────────────────┘               │
+                       │                                                                                       │
+                       └─ 7 WorkflowObserver (Telemetría & Streaming) ─────────────────────────────────────────┘
 ```
 
-Las Fases 1 y 2 son independientes entre sí y pueden ir en paralelo. La 3 no arranca hasta
-que la 2 esté mergeada (necesita historial para cargar llamadas y resultados de
-herramientas). La 4 se beneficia de la 1 pero no la bloquea.
+- **Fases 0, 1 y 2** forman la base de estabilidad, resiliencia y contexto.
+- **Fase 3** introduce el uso de herramientas e interacción con el entorno.
+- **Fase 4 y 5** permiten iteración estructurada y manejo formal de archivos generados.
+- **Fase 6** capitaliza las herramientas, bucles y artefactos para auto-corrección autónoma de código.
+- **Fase 7** añade observabilidad transversal a todo el ciclo de vida del harness.

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 
-from .base import Message, Provider, ToolCall, ToolSpec
+from ..observability import emit_usage
+from .base import Message, Provider, ToolCall, ToolSpec, Usage
 
 try:
     import anthropic
@@ -45,6 +46,16 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict]:
     return result
 
 
+def _usage_from_anthropic(response) -> Usage | None:
+    raw = getattr(response, "usage", None)
+    if raw is None:
+        return None
+    return Usage(
+        input_tokens=getattr(raw, "input_tokens", 0) or 0,
+        output_tokens=getattr(raw, "output_tokens", 0) or 0,
+    )
+
+
 def _from_anthropic_response(response) -> Message:
     text = "".join(block.text for block in response.content if block.type == "text")
     tool_calls = tuple(
@@ -52,7 +63,15 @@ def _from_anthropic_response(response) -> Message:
         for block in response.content
         if block.type == "tool_use"
     )
-    return Message(role="assistant", content=text, tool_calls=tool_calls)
+    # Anthropic's stop_reason vocabulary is the neutral one, so it passes straight
+    # through; the OpenAI adapter is the side that has to translate.
+    return Message(
+        role="assistant",
+        content=text,
+        tool_calls=tool_calls,
+        stop_reason=getattr(response, "stop_reason", None),
+        usage=_usage_from_anthropic(response),
+    )
 
 
 class AnthropicProvider(Provider):
@@ -101,4 +120,7 @@ class AnthropicProvider(Provider):
             ]
 
         response = self._client.messages.create(**kwargs)
-        return _from_anthropic_response(response)
+        reply = _from_anthropic_response(response)
+        if reply.usage is not None:
+            emit_usage(reply.usage)
+        return reply

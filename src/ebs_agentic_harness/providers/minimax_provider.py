@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from ._openai_compat import OpenAICompatibleProvider, from_openai_message
+from ._openai_compat import OpenAICompatibleProvider
 from .base import Message, ToolSpec
 
 DEFAULT_BASE_URL = "https://api.minimax.io/v1"
@@ -44,8 +44,10 @@ class MiniMaxProvider(OpenAICompatibleProvider):
         response = self._client.chat.completions.create(
             **self._request_kwargs(messages, system, tools)
         )
-        reply = from_openai_message(response.choices[0].message)
+        reply = self._reply_from(response)
         if not self.include_reasoning:
-            # Strip only the reasoning text; leave any tool_calls untouched.
+            # Strip only the reasoning text; leave tool_calls, stop_reason and
+            # usage untouched -- a reply stripped down to "" because the whole
+            # budget went to <think> is only diagnosable from stop_reason.
             reply = replace(reply, content=_THINK_BLOCK_RE.sub("", reply.content).strip())
         return reply

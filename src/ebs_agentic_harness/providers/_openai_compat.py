@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import os
 
-from .base import Message, Provider, ToolCall, ToolSpec
+from ..observability import emit_usage
+from .base import Message, Provider, ToolCall, ToolSpec, Usage
 
 try:
     import openai
@@ -67,12 +68,45 @@ def to_openai_tools(tools: list[ToolSpec] | None) -> list[dict] | None:
     ]
 
 
-def from_openai_message(message) -> Message:
+# OpenAI's finish_reason vocabulary mapped onto the neutral one (see
+# base.STOP_REASONS). "length" is the one that matters: it means truncated.
+FINISH_REASONS = {
+    "stop": "end_turn",
+    "length": "max_tokens",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "content_filter": "content_filter",
+}
+
+
+def stop_reason_from_openai(finish_reason: str | None) -> str | None:
+    if finish_reason is None:
+        return None
+    return FINISH_REASONS.get(finish_reason, finish_reason)
+
+
+def usage_from_openai(response) -> Usage | None:
+    """Read the token counts off a response, if the vendor reported any.
+
+    All getattr, because OpenAI-compatible endpoints vary in what they fill in
+    and a missing count must degrade to "unknown", never to a crash.
+    """
+    raw = getattr(response, "usage", None)
+    if raw is None:
+        return None
+    return Usage(
+        input_tokens=getattr(raw, "prompt_tokens", 0) or 0,
+        output_tokens=getattr(raw, "completion_tokens", 0) or 0,
+    )
+
+
+def from_openai_message(message, *, finish_reason: str | None = None, usage: Usage | None = None) -> Message:
     """Parse an OpenAI/MiniMax response message into a neutral Message.
 
     Uses getattr for tool_calls since minimal test doubles (and some
     OpenAI-compatible vendors) may omit the attribute entirely rather than
-    setting it to None.
+    setting it to None. finish_reason/usage are keyword-only and optional, so
+    a caller written before token accounting existed still works.
     """
     raw_tool_calls = getattr(message, "tool_calls", None) or []
     tool_calls = tuple(
@@ -83,7 +117,13 @@ def from_openai_message(message) -> Message:
         )
         for call in raw_tool_calls
     )
-    return Message(role="assistant", content=message.content or "", tool_calls=tool_calls)
+    return Message(
+        role="assistant",
+        content=message.content or "",
+        tool_calls=tool_calls,
+        stop_reason=stop_reason_from_openai(finish_reason),
+        usage=usage,
+    )
 
 
 class OpenAICompatibleProvider(Provider):
@@ -139,6 +179,22 @@ class OpenAICompatibleProvider(Provider):
             kwargs["tools"] = openai_tools
         return kwargs
 
+    def _reply_from(self, response) -> Message:
+        """Neutral Message out of a raw response, reporting the spend as it goes.
+
+        Every subclass that overrides complete() goes through here, so token
+        accounting can't be forgotten by the one adapter that needed a tweak.
+        """
+        choice = response.choices[0]
+        reply = from_openai_message(
+            choice.message,
+            finish_reason=getattr(choice, "finish_reason", None),
+            usage=usage_from_openai(response),
+        )
+        if reply.usage is not None:
+            emit_usage(reply.usage)
+        return reply
+
     def complete(
         self,
         messages: list[Message],
@@ -149,4 +205,4 @@ class OpenAICompatibleProvider(Provider):
         response = self._client.chat.completions.create(
             **self._request_kwargs(messages, system, tools)
         )
-        return from_openai_message(response.choices[0].message)
+        return self._reply_from(response)

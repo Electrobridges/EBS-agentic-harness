@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ._openai_compat import OpenAICompatibleProvider, from_openai_message
+from ._openai_compat import OpenAICompatibleProvider
 from .base import Message, ToolSpec
 
 
@@ -38,7 +38,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
             **self._request_kwargs(messages, system, tools)
         )
         message = response.choices[0].message
-        reply = from_openai_message(message)
+        reply = self._reply_from(response)
         if self.include_reasoning:
             reasoning = getattr(message, "reasoning_content", None)
             if reasoning:

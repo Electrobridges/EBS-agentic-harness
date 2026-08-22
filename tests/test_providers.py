@@ -17,6 +17,7 @@ from ebs_agentic_harness.providers import (
     ToolCall,
     ToolResult,
     ToolSpec,
+    Usage,
 )
 from ebs_agentic_harness.providers._env import load_env_file
 
@@ -503,3 +504,82 @@ def test_load_env_file_does_not_override_existing_os_environ(monkeypatch, tmp_pa
     load_env_file()
 
     assert os.environ["MINIMAX_API_KEY"] == "from-os-env"
+
+
+def test_openai_provider_reports_usage_and_normalizes_finish_reason(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    provider = OpenAIProvider(model="gpt-5")
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="a medias"), finish_reason="length")],
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=8),
+        ),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.usage == Usage(input_tokens=120, output_tokens=8)
+    assert reply.usage.total_tokens == 128
+    assert reply.stop_reason == "max_tokens"
+    assert reply.truncated
+
+
+def test_openai_provider_leaves_usage_none_when_the_vendor_reports_none(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    provider = OpenAIProvider(model="gpt-5")
+    monkeypatch.setattr(
+        provider._client.chat.completions, "create", lambda **kwargs: _fake_openai_response("hola")
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.usage is None
+    assert reply.stop_reason is None
+    assert not reply.truncated
+
+
+def test_anthropic_provider_reports_usage_and_stop_reason(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    provider = AnthropicProvider(model="claude-sonnet-5")
+    monkeypatch.setattr(
+        provider._client.messages,
+        "create",
+        lambda **kwargs: SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="hola")],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=40, output_tokens=5),
+        ),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.usage == Usage(input_tokens=40, output_tokens=5)
+    assert reply.stop_reason == "end_turn"
+
+
+def test_minimax_keeps_usage_and_stop_reason_after_stripping_the_think_block(monkeypatch):
+    # The reply that started this: the whole budget went to <think>, the strip
+    # left "", and without stop_reason an empty answer looks like a fine call.
+    monkeypatch.setenv("MINIMAX_API_KEY", "test-key")
+    provider = MiniMaxProvider(model="MiniMax-M3")
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="<think>razonando y razonando</think>"),
+                    finish_reason="length",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=30, completion_tokens=16),
+        ),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == ""
+    assert reply.truncated, "an empty answer must still carry why it is empty"
+    assert reply.usage == Usage(input_tokens=30, output_tokens=16)

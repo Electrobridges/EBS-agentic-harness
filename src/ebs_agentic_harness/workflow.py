@@ -37,9 +37,13 @@ class Workflow:
 
     Because a node may only depend on names already present in the graph,
     every Workflow is a DAG by construction — no cycle check is needed.
+
+    name is purely descriptive: it labels the run for observers and artifact
+    handlers, which report on and store per workflow, not per node.
     """
 
     nodes: dict[str, Node] = field(default_factory=dict)
+    name: str = "workflow"
 
     def add(
         self,

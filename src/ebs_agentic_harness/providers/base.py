@@ -32,6 +32,51 @@ class ToolResult:
     is_error: bool = False
 
 
+# Neutral stop reasons, following Anthropic's vocabulary because it is the more
+# explicit of the two wire formats. OpenAI's finish_reason values map onto it.
+# Anthropic's own guidance is to branch on this *before* trusting the content:
+# https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons
+STOP_REASONS = ("end_turn", "max_tokens", "tool_use", "stop_sequence", "content_filter")
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token accounting for one or more model calls.
+
+    Vendors report the same three numbers under different names (OpenAI:
+    prompt/completion_tokens, Anthropic: input/output_tokens), so the adapters
+    normalize into this. Kept addable because the interesting number is almost
+    never one call: it is a node that looped, or a whole workflow.
+
+    requests counts the calls behind the numbers -- four cheap retries and one
+    expensive call are not the same bill, and averaging hides that.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    requests: int = 1
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
+
+    def __add__(self, other: Usage) -> Usage:
+        if not isinstance(other, Usage):
+            return NotImplemented
+        return Usage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            requests=self.requests + other.requests,
+        )
+
+    def __radd__(self, other: Usage | int) -> Usage:
+        # sum() starts from 0, and summing a node's calls (or a run's nodes) is
+        # exactly what callers want to do with these.
+        if other == 0:
+            return self
+        return self.__add__(other)
+
+
 @dataclass(frozen=True)
 class Message:
     role: Literal["user", "assistant"]
@@ -44,6 +89,16 @@ class Message:
     # OpenAI/MiniMax adapter expands it into the one-message-per-result shape they need.
     tool_calls: tuple[ToolCall, ...] = ()
     tool_results: tuple[ToolResult, ...] = ()
+    # Why the model stopped, normalized to STOP_REASONS, and what the call cost.
+    # Both default to None so a Provider written before they existed -- or a
+    # vendor that reports neither -- keeps building Messages exactly as before.
+    stop_reason: str | None = None
+    usage: Usage | None = None
+
+    @property
+    def truncated(self) -> bool:
+        """True when the model was cut off mid-answer by the token budget."""
+        return self.stop_reason == "max_tokens"
 
 
 @dataclass(frozen=True)

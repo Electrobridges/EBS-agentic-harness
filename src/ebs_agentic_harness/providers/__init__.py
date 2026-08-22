@@ -1,7 +1,7 @@
 from ._env import load_env_file
 from ._openai_compat import OpenAICompatibleProvider
 from .anthropic_provider import AnthropicProvider
-from .base import Conversation, Message, Provider, ToolCall, ToolResult, ToolSpec
+from .base import Conversation, Message, Provider, ToolCall, ToolResult, ToolSpec, Usage
 from .deepseek_provider import DeepSeekProvider
 from .groq_provider import GroqProvider
 from .kimi_provider import KimiProvider
@@ -26,4 +26,5 @@ __all__ = [
     "ToolCall",
     "ToolResult",
     "ToolSpec",
+    "Usage",
 ]
