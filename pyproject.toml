@@ -17,8 +17,12 @@ dependencies = []
 anthropic = ["anthropic>=0.40"]
 openai = ["openai>=1.50"]
 minimax = ["openai>=1.50"]
+kimi = ["openai>=1.50"]
+deepseek = ["openai>=1.50"]
+qwen = ["openai>=1.50"]
+groq = ["openai>=1.50"]
 dotenv = ["python-dotenv>=1.0"]
-providers = ["ebs-agentic-harness[anthropic,openai,dotenv]"]
+providers = ["ebs-agentic-harness[anthropic,openai,minimax,kimi,deepseek,qwen,groq,dotenv]"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

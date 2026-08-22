@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 
-from .base import Message, ToolCall, ToolSpec
+from .base import Message, Provider, ToolCall, ToolSpec
+
+try:
+    import openai
+except ImportError:
+    openai = None
 
 
 def to_openai_messages(messages: list[Message], *, system: str | None) -> list[dict]:
@@ -78,3 +84,69 @@ def from_openai_message(message) -> Message:
         for call in raw_tool_calls
     )
     return Message(role="assistant", content=message.content or "", tool_calls=tool_calls)
+
+
+class OpenAICompatibleProvider(Provider):
+    """Base for vendors that expose an OpenAI-compatible chat completions API.
+
+    A subclass sets three class attributes to plug the `openai` SDK into its
+    own endpoint -- everything else (message/tool translation, max_tokens,
+    retries/timeout) is shared here:
+      - default_base_url: the vendor's OpenAI-compatible endpoint.
+      - api_key_env_var: the env var name that vendor's own docs use.
+      - pip_extra: this project's pyproject.toml extra that pulls in `openai`.
+    """
+
+    default_base_url: str
+    api_key_env_var: str
+    pip_extra: str
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        max_tokens: int | None = None,
+        max_retries: int = 3,
+        timeout: float | None = 60.0,
+    ) -> None:
+        super().__init__(model)
+        if openai is None:
+            raise ImportError(
+                f"{type(self).__name__} requires the 'openai' package: "
+                f"pip install -e '.[{self.pip_extra}]'"
+            )
+        self._client = openai.OpenAI(
+            api_key=api_key or os.environ.get(self.api_key_env_var),
+            base_url=base_url or self.default_base_url,
+            max_retries=max_retries,
+            timeout=timeout,
+        )
+        self.max_tokens = max_tokens
+
+    def _request_kwargs(
+        self,
+        messages: list[Message],
+        system: str | None,
+        tools: list[ToolSpec] | None,
+    ) -> dict:
+        kwargs: dict = {"model": self.model, "messages": to_openai_messages(messages, system=system)}
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
+        openai_tools = to_openai_tools(tools)
+        if openai_tools:
+            kwargs["tools"] = openai_tools
+        return kwargs
+
+    def complete(
+        self,
+        messages: list[Message],
+        *,
+        system: str | None = None,
+        tools: list[ToolSpec] | None = None,
+    ) -> Message:
+        response = self._client.chat.completions.create(
+            **self._request_kwargs(messages, system, tools)
+        )
+        return from_openai_message(response.choices[0].message)

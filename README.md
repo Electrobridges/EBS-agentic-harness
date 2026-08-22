@@ -29,6 +29,7 @@ python -m venv .venv
 
 pip install -e ".[dev]"                 # core + dev tooling (pytest, ruff)
 pip install -e ".[anthropic,minimax]"   # add a specific provider's real SDK
+                                         # other providers: openai, kimi, deepseek, qwen, groq
 ```
 
 Provider API keys can be set as environment variables, or dropped in a `.env`

@@ -8,8 +8,12 @@ import pytest
 from ebs_agentic_harness import Message
 from ebs_agentic_harness.providers import (
     AnthropicProvider,
+    DeepSeekProvider,
+    GroqProvider,
+    KimiProvider,
     MiniMaxProvider,
     OpenAIProvider,
+    QwenProvider,
     ToolCall,
     ToolResult,
     ToolSpec,
@@ -377,6 +381,106 @@ def test_minimax_provider_passes_max_tokens_when_given(monkeypatch):
     provider.complete([Message(role="user", content="hi")])
 
     assert captured["max_tokens"] == 8000
+
+
+def test_kimi_provider_targets_moonshot_base_url_and_reads_its_env_var(monkeypatch):
+    monkeypatch.setenv("MOONSHOT_API_KEY", "test-key")
+    provider = KimiProvider(model="kimi-k2")
+
+    assert str(provider._client.base_url).startswith("https://api.moonshot.ai")
+
+    captured = {}
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: captured.update(kwargs) or _fake_openai_response("hola"),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "hola"
+    assert captured == {"model": "kimi-k2", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_qwen_provider_targets_dashscope_base_url_and_reads_its_env_var(monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    provider = QwenProvider(model="qwen-plus")
+
+    assert str(provider._client.base_url).startswith("https://dashscope.aliyuncs.com")
+
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: _fake_openai_response("hola"),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "hola"
+
+
+def test_groq_provider_targets_groq_base_url_and_reads_its_env_var(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    provider = GroqProvider(model="llama-3.3-70b-versatile")
+
+    assert str(provider._client.base_url).startswith("https://api.groq.com")
+
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: _fake_openai_response("hola"),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "hola"
+
+
+def test_deepseek_provider_targets_deepseek_base_url_and_reads_its_env_var(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    provider = DeepSeekProvider(model="deepseek-chat")
+
+    assert str(provider._client.base_url).startswith("https://api.deepseek.com")
+
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: _fake_openai_response("hola"),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "hola"
+
+
+def test_deepseek_provider_hides_reasoning_content_by_default(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    provider = DeepSeekProvider(model="deepseek-reasoner")
+    fake_message = SimpleNamespace(content="la respuesta final", reasoning_content="pensando paso a paso...")
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: SimpleNamespace(choices=[SimpleNamespace(message=fake_message)]),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "la respuesta final"
+
+
+def test_deepseek_provider_prepends_reasoning_content_when_include_reasoning(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    provider = DeepSeekProvider(model="deepseek-reasoner", include_reasoning=True)
+    fake_message = SimpleNamespace(content="la respuesta final", reasoning_content="pensando paso a paso...")
+    monkeypatch.setattr(
+        provider._client.chat.completions,
+        "create",
+        lambda **kwargs: SimpleNamespace(choices=[SimpleNamespace(message=fake_message)]),
+    )
+
+    reply = provider.complete([Message(role="user", content="hi")])
+
+    assert reply.content == "<think>pensando paso a paso...</think>\n\nla respuesta final"
 
 
 def test_load_env_file_populates_os_environ_from_dotenv(monkeypatch, tmp_path):
