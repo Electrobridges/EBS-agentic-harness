@@ -25,6 +25,8 @@ class Retrying(Agent):
         retry_on: tuple[type[BaseException], ...] = (Exception,),
     ) -> None:
         super().__init__(name=agent.name)
+        if attempts < 1:
+            raise ValueError(f"attempts must be >= 1, got {attempts}")
         self.agent = agent
         self.attempts = attempts
         self.backoff = backoff
@@ -38,4 +40,3 @@ class Retrying(Agent):
                 if attempt == self.attempts - 1:
                     raise
                 time.sleep(self.backoff * (2**attempt))
-        raise ValueError(f"attempts must be >= 1, got {self.attempts}")

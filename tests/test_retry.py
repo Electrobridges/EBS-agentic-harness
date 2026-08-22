@@ -63,3 +63,8 @@ def test_retrying_drops_into_a_workflow_as_a_normal_node():
     result = Orchestrator().run(workflow, initial_input="hi")
 
     assert result.outputs["flaky_node"] == "ok after 2 calls: hi"
+
+
+def test_retrying_rejects_an_attempts_count_below_one():
+    with pytest.raises(ValueError, match="attempts must be >= 1"):
+        Retrying(FlakyAgent(fail_times=0), attempts=0)
