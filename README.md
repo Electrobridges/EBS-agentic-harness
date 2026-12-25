@@ -1,4 +1,8 @@
-# EBS Agentic Harness
+<p align="center">
+  <img src="docs/img/logo.png" width="112" alt="EBS Agentic Harness logo">
+</p>
+
+<h1 align="center">EBS Agentic Harness</h1>
 
 Multi-agent, multi-provider workflow orchestration framework for ElectroBridges
 Solutions (EBS). The point of the project: an agent backed by one company's
